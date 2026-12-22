@@ -910,6 +910,11 @@ class OVVoxCPM2Model:
         self._feat_encoder = core.compile_model(md / FEAT_ENCODER_NAME, d, config)
         self._decode_heads = core.compile_model(md / DECODE_HEADS_NAME, d, config)
         self._dit_est = core.compile_model(md / DIT_ESTIMATOR_NAME, d, config)
+        self._feat_encoder_request = self._feat_encoder.create_infer_request()
+        self._decode_heads_request = self._decode_heads.create_infer_request()
+        self._dit_est_request = self._dit_est.create_infer_request()
+        self._beam_idx = np.zeros(1, dtype=np.int32)
+        self._cfm_buffers = {}
         self._vae_enc = core.compile_model(md / AUDIO_VAE_ENCODER_NAME, d, {**config, "INFERENCE_PRECISION_HINT": "f32"})
         self._vae_dec = core.compile_model(md / AUDIO_VAE_DECODER_NAME, d, config)
 
@@ -937,14 +942,25 @@ class OVVoxCPM2Model:
         self._residual_lm = self._residual_lm_compiled.create_infer_request()
         self._residual_lm_n_out = len(self._residual_lm_compiled.outputs)
 
-    @staticmethod
-    def _stateful_inputs(inputs_embeds, attention_mask, position_ids):
+    def _stateful_inputs(self, inputs_embeds, attention_mask, position_ids):
+        embeds = inputs_embeds if inputs_embeds.dtype == np.float32 else inputs_embeds.astype(np.float32)
         return {
-            "inputs_embeds": inputs_embeds.astype(np.float32),
+            "inputs_embeds": embeds,
             "attention_mask": attention_mask,
             "position_ids": position_ids,
-            "beam_idx": np.array([0], dtype=np.int32),
+            "beam_idx": self._beam_idx,
         }
+
+    def _run_feat_encoder(self, audio_features: np.ndarray) -> np.ndarray:
+        self._feat_encoder_request.infer({"audio_features": audio_features}, share_outputs=True)
+        return self._feat_encoder_request.get_output_tensor(0).data.copy()
+
+    def _run_decode_heads(self, lm_hidden: np.ndarray, res_hidden: np.ndarray):
+        self._decode_heads_request.infer({"lm_hidden": lm_hidden, "res_hidden": res_hidden}, share_outputs=True)
+        return (
+            self._decode_heads_request.get_output_tensor(0).data.copy(),
+            self._decode_heads_request.get_output_tensor(1).data.copy(),
+        )
 
     def _infer_stateful(self, request, inputs_embeds, attention_mask, position_ids, n_out=1):
         """Run inference on a stateful LM model, returns list of output numpy arrays."""
@@ -1036,6 +1052,25 @@ class OVVoxCPM2Model:
             )
             return self._fused_solver.get_output_tensor(0).data.copy()
 
+        key = (B, mu.shape[1], D, P)
+        cached = self._cfm_buffers.get(key)
+        if cached is None:
+            cached = (
+                np.empty((2 * B, D, P), dtype=np.float32),
+                np.zeros((2 * B, mu.shape[1]), dtype=np.float32),
+                np.empty(2 * B, dtype=np.float32),
+                np.zeros(2 * B, dtype=np.float32),
+                np.empty((2 * B, D, P), dtype=np.float32),
+            )
+            self._cfm_buffers[key] = cached
+        x_in, mu_in, t_in, dt_in, cond_in = cached
+        mu_in[:B] = mu
+        mu_in[B:] = 0.0
+        cond_in[:B] = cond
+        cond_in[B:] = cond
+        dt_in.fill(0.0)
+        dit_inputs = {"x": x_in, "mu": mu_in, "t": t_in, "cond": cond_in, "dt": dt_in}
+
         x = z.copy()
         t = float(t_span[0])
         dt = float(t_span[0] - t_span[1])
@@ -1045,15 +1080,12 @@ class OVVoxCPM2Model:
             if step <= zero_init_steps:
                 dphi = np.zeros_like(x)
             else:
-                # Double-batch for CFG (positive + negative)
-                x_in = np.concatenate([x, x], axis=0).astype(np.float32)
-                mu_in = np.zeros([2 * B, mu.shape[1]], dtype=np.float32)
-                mu_in[:B] = mu
-                t_in = np.full(2 * B, t, dtype=np.float32)
-                dt_in = np.zeros(2 * B, dtype=np.float32)  # mean_mode=false
-                cond_in = np.concatenate([cond, cond], axis=0).astype(np.float32)
+                x_in[:B] = x
+                x_in[B:] = x
+                t_in.fill(t)
 
-                out = self._dit_est({"x": x_in, "mu": mu_in, "t": t_in, "cond": cond_in, "dt": dt_in})[0]
+                self._dit_est_request.infer(dit_inputs, share_outputs=True)
+                out = self._dit_est_request.get_output_tensor(0).data
                 dphi_pos = out[:B]
                 dphi_neg = out[B:]
 
@@ -1125,7 +1157,7 @@ class OVVoxCPM2Model:
         decode_patch_len = self.patch_size * self.decode_chunk_size
 
         # 1. Encode audio features
-        feat_embed = self._feat_encoder({"audio_features": audio_feat})[0]  # [1, T, H]
+        feat_embed = self._run_feat_encoder(audio_feat)  # [1, T, H]
 
         # 2. Text embeddings (scale_emb=1.0 since use_mup=false)
         text_embed = self._embed_tokens({"input_ids": text_token})[0]  # [1, T, H]
@@ -1185,9 +1217,7 @@ class OVVoxCPM2Model:
             # Decode heads: dit_projections + stop_predictor in one call
             lm_h = lm_hidden.reshape(1, self.hidden_size)
             res_h = res_hidden.reshape(1, self.hidden_size)
-            heads_out = self._decode_heads({"lm_hidden": lm_h, "res_hidden": res_h})
-            dit_hidden = heads_out[0]  # [1, 2*H_dit]
-            stop_logits = heads_out[1]  # [1, 2]
+            dit_hidden, stop_logits = self._run_decode_heads(lm_h, res_h)
 
             # CFM Euler solve
             cond = prefix_feat_cond.transpose(0, 2, 1).copy()  # [1, D, P]
@@ -1196,7 +1226,7 @@ class OVVoxCPM2Model:
 
             # Encode predicted feature
             feat_for_enc = pred_feat.reshape(1, 1, P, D)
-            curr_embed = self._feat_encoder({"audio_features": feat_for_enc})[0]  # [1, 1, H]
+            curr_embed = self._run_feat_encoder(feat_for_enc)  # [1, 1, H]
 
             pred_feat_seq.append(feat_for_enc)
             prefix_feat_cond = pred_feat  # [1, P, D]
@@ -1407,11 +1437,15 @@ class OVVoxCPM2Model:
         min_len: int = 2,
         max_len: int = 2000,
         streaming_prefix_len: int = 4,
+        streaming_block_len: int = 1,
     ) -> Generator[np.ndarray, None, None]:
         """Generate speech in streaming mode, yielding audio chunks.
 
-        Each chunk is a 1-D float32 numpy array containing ~``decode_patch_len``
-        samples (= ``patch_size * decode_chunk_size`` = 3840 samples at 48 kHz ≈ 80 ms).
+        Each chunk is a 1-D float32 numpy array containing ``decode_patch_len``
+        samples per emitted patch (= ``patch_size * decode_chunk_size`` = 3840 samples
+        at 48 kHz ≈ 80 ms). Setting ``streaming_block_len > 1`` batches multiple newly
+        predicted patches per causal VAE decode while retaining ``streaming_prefix_len - 1``
+        patches of left context.
 
         Yields:
             np.ndarray — 1-D float32 PCM waveform chunk.
@@ -1423,7 +1457,43 @@ class OVVoxCPM2Model:
             prompt_text,
         )
 
-        for audio in self._inference(
+        block_len = max(1, int(streaming_block_len))
+        if block_len <= 1:
+            for audio in self._inference(
+                text_token,
+                text_mask,
+                audio_feat,
+                audio_mask,
+                min_len=min_len,
+                max_len=max_len,
+                inference_timesteps=inference_timesteps,
+                cfg_value=cfg_value,
+                streaming=True,
+                streaming_prefix_len=streaming_prefix_len,
+                decode_audio=True,
+            ):
+                yield audio
+            return
+
+        decode_patch_len = self.patch_size * self.decode_chunk_size
+        left_ctx_len = max(0, streaming_prefix_len - 1)
+        ctx_feats = []
+        pending = []
+        seeded = False
+
+        def flush():
+            nonlocal ctx_feats
+            chunk_feats = ctx_feats + pending
+            chunk = np.concatenate(chunk_feats, axis=1)
+            latent_chunk = chunk.transpose(0, 3, 1, 2).reshape(1, self.feat_dim, -1)
+            audio = self.decode_latent(latent_chunk)
+            emit_len = len(pending) * decode_patch_len
+            if left_ctx_len > 0:
+                ctx_feats = chunk_feats[-left_ctx_len:]
+            pending.clear()
+            return audio[..., -emit_len:].reshape(-1)
+
+        for _, pred_feat_seq, _ in self._inference(
             text_token,
             text_mask,
             audio_feat,
@@ -1434,6 +1504,14 @@ class OVVoxCPM2Model:
             cfg_value=cfg_value,
             streaming=True,
             streaming_prefix_len=streaming_prefix_len,
-            decode_audio=True,
+            decode_audio=False,
         ):
-            yield audio
+            if not seeded:
+                seeded = True
+                if left_ctx_len > 0 and len(pred_feat_seq) > 1:
+                    ctx_feats = list(pred_feat_seq[:-1])[-left_ctx_len:]
+            pending.append(pred_feat_seq[-1])
+            if len(pending) >= block_len:
+                yield flush()
+        if pending:
+            yield flush()
